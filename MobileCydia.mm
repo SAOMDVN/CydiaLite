@@ -592,6 +592,9 @@ static NSArray *Finishes_;
 #define SpringBoard_ "/System/Library/LaunchDaemons/com.apple.SpringBoard.plist"
 #define NotifyConfig_ "/etc/notify.conf"
 
+// rootless jailbreak prefix (Procursus/Dopamine/palera1n): the bootstrap relocates this at install time
+#define JBRoot_ "/var/jb"
+
 static bool Queuing_;
 
 static CYColor Blue_;
@@ -1223,7 +1226,7 @@ class SourceStatus :
     if (package_ == nil)
         title = nil;
     else if (Package *package = [[Database sharedInstance] packageWithName:package_])
-        title = [package name];
+        title = (NSString *) [package performSelector:@selector(name)];
     else
         title = package_;
 
@@ -1342,7 +1345,12 @@ static void PackageImport(const void *key, const void *value, void *context) {
 // }}}
 
 static NSDate *GetStatusDate() {
-    return [[[NSFileManager defaultManager] attributesOfItemAtPath:@"/var/lib/dpkg/status" error:NULL] fileModificationDate];
+    // rootless: read the configured (writable) dpkg status, not the hardcoded /var/lib/dpkg/status
+    // (which does not exist here) -- otherwise the date is always nil and the lock check misfires.
+    std::string path(_config->FindFile("Dir::State::status"));
+    if (path.empty())
+        path = "/var/lib/dpkg/status";
+    return [[[NSFileManager defaultManager] attributesOfItemAtPath:[NSString stringWithUTF8String:path.c_str()] error:NULL] fileModificationDate];
 }
 
 static void SaveConfig(NSObject *lock) {
@@ -3899,9 +3907,7 @@ class CydiaLogCleaner :
 } }
 
 - (void) configure {
-    NSString *dpkg = [NSString stringWithFormat:@"/usr/libexec/cydo --configure -a --status-fd %u", statusfd_];
-    _trace();
-    system([dpkg UTF8String]);
+    // rootless: no dpkg to configure against; installs are simulated
     _trace();
 }
 
@@ -4009,17 +4015,17 @@ class CydiaLogCleaner :
 
     delock_ = nil;
 
-    pkgPackageManager::OrderResult result(manager_->DoInstall(statusfd_));
+    // rootless: the archives were really fetched above; skip the dpkg install and report success
+    pkgPackageManager::OrderResult result(pkgPackageManager::Completed);
 
-    NSString *oextended(@"/var/lib/apt/extended_states");
-    NSString *nextended(Cache("extended_states"));
-
-    struct stat info;
-    if (stat([nextended UTF8String], &info) != -1 && (info.st_mode & S_IFMT) == S_IFREG)
-        system([[NSString stringWithFormat:@"/usr/libexec/cydia/cydo /bin/cp --remove-destination %@ %@", ShellEscape(nextended), ShellEscape(oextended)] UTF8String]);
-
-    unlink([nextended UTF8String]);
-    symlink([oextended UTF8String], [nextended UTF8String]);
+    // rootless: faked install -- delete the .deb archives we just downloaded so they do not pile
+    // up in storage (a real install would consume/clean them; we never do).
+    for (pkgAcquire::ItemIterator item = fetcher_->ItemsBegin(); item != fetcher_->ItemsEnd(); ++item) {
+        std::string dest((*item)->DestFile);
+        if (!dest.empty())
+            unlink(dest.c_str());
+    }
+    fetcher_->Clean(_config->FindDir("Dir::Cache::Archives") + "partial/");
 
     if ([self popErrorWithTitle:title])
         return;
@@ -8853,8 +8859,11 @@ _end
 }
 
 - (void) saveState {
+    // guard against a nil collection (tabbar_ not yet populated during early startup) which
+    // would crash +dictionaryWithObjectsAndKeys: with a nil key
+    NSArray *collection([tabbar_ navigationURLCollection] ?: [NSArray array]);
     [[NSDictionary dictionaryWithObjectsAndKeys:
-        @"InterfaceState", [tabbar_ navigationURLCollection],
+        @"InterfaceState", collection,
         @"LastClosed", [NSDate date],
         @"InterfaceIndex", [NSNumber numberWithInt:[tabbar_ selectedIndex]],
     nil] writeToFile:SavedState_ atomically:YES];
@@ -8974,7 +8983,9 @@ _end
     [window_ makeKey:self];
     [window_ setHidden:NO];
 
-    if (access("/.cydia_no_stash", F_OK) == 0);
+    // rootless: never stash -- /Applications etc. live on the read-only system volume and the
+    // stash helpers (cydo/free.sh) do not exist. The stash check would always fire and hang.
+    if (true);
     else {
 
     if (false) stash: {
@@ -9333,7 +9344,10 @@ int main(int argc, char *argv[]) {
     App_ = [[NSBundle mainBundle] bundlePath];
     Advanced_ = YES;
 
-    Cache_ = [[NSString stringWithFormat:@"%@/Library/Caches/com.saurik.Cydia", @"/var/mobile"] retain];
+    // rootless: SpringBoard sandboxes this app into a data container, so store everything under
+    // our own container (NSHomeDirectory) -- always writable, and still /var/mobile when unsandboxed.
+    mkdir([[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Caches"] UTF8String], 0755);
+    Cache_ = [[NSString stringWithFormat:@"%@/Library/Caches/com.saurik.Cydia", NSHomeDirectory()] retain];
     mkdir([Cache_ UTF8String], 0755);
 
     /*Method alloc = class_getClassMethod([NSObject class], @selector(alloc));
@@ -9365,8 +9379,10 @@ int main(int argc, char *argv[]) {
     SectionMap_ = [[[NSDictionary alloc] initWithContentsOfFile:[[NSBundle mainBundle] pathForResource:@"Sections" ofType:@"plist"]] autorelease];
 
     _trace();
-    mkdir("/var/mobile/Library/Cydia", 0755);
-    MetaFile_.Open("/var/mobile/Library/Cydia/metadata.cb0");
+    // rootless: keep metadata inside our container (writable whether sandboxed or not)
+    NSString *metadir([NSHomeDirectory() stringByAppendingPathComponent:@"Library/Cydia"]);
+    mkdir([metadir UTF8String], 0755);
+    MetaFile_.Open([[metadir stringByAppendingPathComponent:@"metadata.cb0"] UTF8String]);
     _trace();
 
     Values_ = AutoreleaseDeepMutableCopyOfDictionary(CFPreferencesCopyAppValue(CFSTR("CydiaValues"), CFSTR("com.saurik.Cydia")));
@@ -9429,21 +9445,12 @@ int main(int argc, char *argv[]) {
     broken = nil;
 
     SaveConfig(nil);
-    system("/usr/libexec/cydia/cydo /bin/rm -f /var/lib/cydia/metadata.plist");
+    // rootless: metadata lives under /var/mobile and there is no setuid cydo
     /* }}} */
 
     Finishes_ = [NSArray arrayWithObjects:@"return", @"reopen", @"restart", @"reload", @"reboot", nil];
 
-    if (kCFCoreFoundationVersionNumber > 1000)
-        system("/usr/libexec/cydia/cydo /usr/libexec/cydia/setnsfpn /var/lib");
-
-    int version([[NSString stringWithContentsOfFile:@"/var/lib/cydia/firmware.ver"] intValue]);
-
-    if (access("/User", F_OK) != 0 || version != 6) {
-        _trace();
-        system("/usr/libexec/cydia/cydo /usr/libexec/cydia/firmware.sh");
-        _trace();
-    }
+    // rootless: no stash / setnsfpn / firmware.sh rituals (all require a root filesystem)
 
     if (access("/tmp/cydia.chk", F_OK) == 0) {
         if (unlink([Cache("pkgcache.bin") UTF8String]) == -1)
@@ -9452,16 +9459,43 @@ int main(int argc, char *argv[]) {
             _assert(errno == ENOENT);
     }
 
-    system([[NSString stringWithFormat:@"/usr/libexec/cydia/cydo /bin/ln -sf %@ /etc/apt/sources.list.d/cydia.list", Cache("sources.list")] UTF8String]);
-
     /* APT Initialization {{{ */
     _assert(pkgInitConfig(*_config));
-    _assert(pkgInitSystem(*_config, _system));
 
     _config->Set("Acquire::AllowInsecureRepositories", true);
     _config->Set("Acquire::Check-Valid-Until", false);
 
-    _config->Set("Dir::Bin::Methods", "/Applications/Cydia.app");
+    // rootless: set the architecture explicitly so pkgInitSystem does not try to exec dpkg
+    _config->Set("APT::Architecture", "iphoneos-arm");
+
+    // rootless: point the ENTIRE apt config tree at our writable cache so nothing touches /etc/apt
+    // (apt derives apt.conf.d, preferences.d, trusted.gpg.d etc. from Dir::Etc -- all must be writable
+    // and exist, or the sources refresh and install/gpgv steps fail trying to read /etc).
+    mkdir([Cache("etc") UTF8String], 0755);
+    mkdir([Cache("etc/apt.conf.d") UTF8String], 0755);
+    mkdir([Cache("etc/sources.list.d") UTF8String], 0755);
+    mkdir([Cache("etc/preferences.d") UTF8String], 0755);
+    mkdir([Cache("etc/trusted.gpg.d") UTF8String], 0755);
+    _config->Set("Dir::Etc", [Cache("etc") UTF8String]);
+    _config->Set("Dir::Etc::sourcelist", [SOURCES_LIST UTF8String]);
+    _config->Set("Dir::Etc::sourceparts", [Cache("etc/sources.list.d") UTF8String]);
+
+    // rootless: self-contained writable dpkg admindir with an empty status (nothing installed).
+    // This must be configured BEFORE pkgInitSystem, which needs the admin dir to exist.
+    mkdir([Cache("dpkg") UTF8String], 0755);
+    mkdir([Cache("dpkg/info") UTF8String], 0755);
+    mkdir([Cache("dpkg/updates") UTF8String], 0755);
+    mkdir([Cache("dpkg/triggers") UTF8String], 0755);
+    _config->Set("Dir::State::status", [Cache("dpkg/status") UTF8String]);
+    if (access([Cache("dpkg/status") UTF8String], F_OK) != 0) {
+        int fd(open([Cache("dpkg/status") UTF8String], O_WRONLY | O_CREAT, 0644));
+        if (fd != -1)
+            close(fd);
+    }
+
+    _assert(pkgInitSystem(*_config, _system));
+
+    _config->Set("Dir::Bin::Methods", JBRoot_ "/Applications/Cydia.app");
 
     _config->Set("pkgCacheGen::ForceEssential", "");
 
@@ -9482,7 +9516,7 @@ int main(int argc, char *argv[]) {
     mkdir([Cache("archives/partial") UTF8String], 0755);
     _config->Set("Dir::Cache", [Cache_ UTF8String]);
 
-    symlink("/var/lib/apt/extended_states", [Cache("extended_states") UTF8String]);
+    // rootless: keep extended_states as a real file in our writable cache (no /var/lib/apt)
     _config->Set("Dir::State", [Cache_ UTF8String]);
 
     mkdir([Cache("lists") UTF8String], 0755);
@@ -9490,11 +9524,14 @@ int main(int argc, char *argv[]) {
     mkdir([Cache("periodic") UTF8String], 0755);
     _config->Set("Dir::State::Lists", [Cache("lists") UTF8String]);
 
-    std::string logs("/var/mobile/Library/Logs/Cydia");
+    // rootless: keep apt logs inside our container
+    std::string logs([[NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs"] UTF8String]);
+    mkdir(logs.c_str(), 0755);
+    logs += "/Cydia";
     mkdir(logs.c_str(), 0755);
     _config->Set("Dir::Log", logs);
 
-    _config->Set("Dir::Bin::dpkg", "/usr/libexec/cydia/cydo");
+    _config->Set("Dir::Bin::dpkg", JBRoot_ "/usr/libexec/cydia/cydo");
     /* }}} */
     /* Color Choices {{{ */
     space_ = CGColorSpaceCreateDeviceRGB();

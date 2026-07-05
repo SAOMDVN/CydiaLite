@@ -62,7 +62,7 @@ static NSString *CYHex(NSData *data, bool reverse = false) {
 }
 
 static NSObject *CYIOGetValue(const char *path, NSString *property) {
-    io_registry_entry_t entry(IORegistryEntryFromPath(kIOMasterPortDefault, path));
+    io_registry_entry_t entry(IORegistryEntryFromPath(MACH_PORT_NULL, path));
     if (entry == MACH_PORT_NULL)
         return nil;
 
